@@ -74,10 +74,10 @@ Each feature in `config/features.json` defines:
       "sources": {
         "github": {
           "repos": [
-            { "owner": "automation-nexus", "repo": "nexus", "branchPatterns": ["035-*", "*ANSTRAT-1899*", "feat/prototype-operator"] },
+            { "owner": "automation-nexus", "repo": "nexus", "branchPatterns": ["035-*", "feat/prototype-operator"] },
             { "owner": "automation-nexus", "repo": "automation-orchestrator-operator" }
           ],
-          "prSearchTerms": ["ANSTRAT-1899", "installer", "operator"]
+          "prSearchTerms": ["installer", "operator"]
         },
         "jiraBoards": [
           { "boardId": 11707, "project": "AAP", "jql": "status != Done ORDER BY updated DESC" }
@@ -88,6 +88,13 @@ Each feature in `config/features.json` defines:
   ]
 }
 ```
+
+**Note on branch patterns and search terms:** Only include **semantic patterns**
+(topic keywords, prefixes) in `branchPatterns` and `prSearchTerms`. Jira ticket
+keys (e.g., `AAP-78469`) are derived automatically from the board query results
+at runtime (see step 3.2.1). The feature-level key from `jiraIssues` is also
+included automatically. This means you never need to update the config when new
+sub-tasks are created under the feature.
 
 ```bash
 if [[ "$AREA_NAME" == "__all__" ]]; then
@@ -118,7 +125,42 @@ else
 fi
 ```
 
-#### 3.2. Fetch GitHub PR Data
+#### 3.2. Fetch Jira Board Data (runs BEFORE GitHub PRs)
+
+**Important:** Board data must be fetched first so that Jira issue keys can be
+used to dynamically derive branch patterns for the GitHub PR search.
+
+For each board in `sources.jiraBoards`:
+
+Use `searchJiraIssuesUsingJql` MCP tool with the configured JQL to get the **direct children** (epics) of the feature.
+
+Then fetch **sub-tasks** — the actual work items — by querying `parent in (KEY1, KEY2, ...)` for all epic keys returned. This two-level query is essential: metrics and staleness should be computed from sub-tasks, not epics.
+
+Compute board summary from the **sub-task level**:
+- Count by status category (To Do, In Progress, In Review, Done since last run)
+- Items that changed status since `LAST_RUN_DATE`
+- Blocked or stale items (in progress but no update in 7+ days) — check at sub-task level only
+- New items added since last run
+
+#### 3.2.1. Derive PR Search Keys from Board Data
+
+After fetching board data, collect **all Jira issue keys** from both the epic
+level and the sub-task level. These keys are used to dynamically augment the
+configured `branchPatterns` and `prSearchTerms` for the GitHub PR search.
+
+This eliminates the need to manually add new ticket numbers to `features.json`
+as sub-tasks are created. The config's `branchPatterns` should contain only
+**semantic patterns** (e.g., `*oauth*`, `*service-account*`) that match by
+topic rather than by ticket number. Ticket-number matching is handled
+automatically by this derivation step.
+
+Derived keys are combined with the configured patterns:
+- Each Jira key becomes an additional branch pattern: `*{KEY}*`
+  (e.g., `*AAP-78750*` matches branch `AAP-78750/fix-sa-role-assignments-ux`)
+- Each Jira key is also added to the PR search terms for title/body matching
+- The feature-level key (e.g., `ANSTRAT-1972`) from `jiraIssues` is included too
+
+#### 3.3. Fetch GitHub PR Data
 
 For each repo defined in `sources.github.repos`:
 
@@ -132,7 +174,8 @@ gh pr list --repo "$OWNER/$REPO" --state merged --limit 20 \
   --search "merged:>=$LAST_RUN_DATE" \
   --json number,title,author,state,headRefName,mergedAt,url,additions,deletions,changedFiles
 
-# Filter PRs by branch patterns and search terms
+# Filter PRs by branch patterns (static from config + derived from board keys)
+# and by search terms (static from config + derived from board keys)
 # Classify: open-needing-review, open-in-progress, recently-merged, recently-closed
 ```
 
@@ -140,20 +183,6 @@ For each relevant PR, compute:
 - Whether it was opened, merged, or updated since `LAST_RUN_DATE`
 - Size category (small <100, medium <500, large <2000, extra-large 2000+)
 - Review status (approved, changes-requested, pending)
-
-#### 3.3. Fetch Jira Board Data
-
-For each board in `sources.jiraBoards`:
-
-Use `searchJiraIssuesUsingJql` MCP tool with the configured JQL to get the **direct children** (epics) of the feature.
-
-Then fetch **sub-tasks** — the actual work items — by querying `parent in (KEY1, KEY2, ...)` for all epic keys returned. This two-level query is essential: metrics and staleness should be computed from sub-tasks, not epics.
-
-Compute board summary from the **sub-task level**:
-- Count by status category (To Do, In Progress, In Review, Done since last run)
-- Items that changed status since `LAST_RUN_DATE`
-- Blocked or stale items (in progress but no update in 7+ days) — check at sub-task level only
-- New items added since last run
 
 #### 3.4. Fetch Jira Feature Data
 
@@ -238,6 +267,13 @@ Produce a concise, structured status comment. The format:
 - PRs: {opened} opened, {merged} merged, {closed} closed since last update
 - Board: {in_progress} in progress, {in_review} in review, {done_since_last} completed
 ```
+
+**Metric definitions — count carefully:**
+- **opened**: PRs with `createdAt >= LAST_RUN_DATE` (newly created in the period).
+  This includes PRs that were opened AND merged within the period — they count
+  toward both "opened" and "merged".
+- **merged**: PRs with `mergedAt >= LAST_RUN_DATE`.
+- **closed**: PRs closed without merge since `LAST_RUN_DATE`.
 
 Rules for synthesis:
 - **Be topical**: Only include changes since last run. Don't repeat stable state.
