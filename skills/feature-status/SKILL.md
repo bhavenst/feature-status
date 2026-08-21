@@ -290,36 +290,59 @@ Milestones live in a **separate, self-recycling Jira comment** rather than inlin
 in status updates. On each `--post` run, the milestone comment is deleted and
 reposted so it stays near the top of recent comments (Jira doesn't support pinning).
 
-#### Finding the existing milestone comment
+**Local storage is the source of truth.** Milestones are always persisted in
+`last-run.json` under a `"milestones"` array. This local copy is authoritative —
+the Jira comment is a rendered view of it. If the Jira comment is accidentally
+deleted, the milestones can be reconstructed from local state without user input.
 
-First check `milestoneCommentId` in the state file (`last-run.json`). If present,
-fetch that comment directly. If it no longer exists (404) or the state has no ID,
-fall back to scanning: fetch comments on the JIRA_FEATURE issue and look for one
-whose ADF body starts with a heading containing `"Milestone Plan —"`.
+The `milestones` array in `last-run.json` uses this structure:
 
-#### If a milestone comment exists
+```json
+{
+  "milestones": [
+    { "id": "M1", "description": "Investigation complete", "status": "Not Started", "dueDate": "2026-09-04" },
+    { "id": "M2", "description": "Implementation complete", "status": "Not Started", "dueDate": "2026-09-18" }
+  ]
+}
+```
 
-1. Parse the existing milestones from the ADF table rows into a readable list
-2. Present the current milestones to the user
-3. Use AskUserQuestion to ask: "Update milestones?"
-   - **Update** — user provides changes via free text (e.g., "Mark M1.6 as Done,
-     add M6 for UI integration"). Apply the changes to the parsed milestones.
+Valid status values: `"Not Started"`, `"In Progress"`, `"Done"`, `"At Risk"`.
+
+#### Loading milestones
+
+1. Load `milestones` array from `last-run.json` — this is the source of truth
+2. If the array exists and is non-empty, use it directly
+3. If no local milestones exist, check for a Jira comment: look up
+   `milestoneCommentId` in state, or scan comments for a heading containing
+   `"Milestone Plan —"`. Parse milestones from the ADF table if found.
+4. If neither source has milestones, treat as "no milestones exist" (prompt to create)
+
+#### If milestones exist (from local state)
+
+1. Present the current milestones to the user
+2. Use AskUserQuestion to ask: "Update milestones?"
+   - **Update** — user provides changes via free text (e.g., "Mark M1 as Done,
+     add M5 for UI integration"). Apply the changes to the local milestones array.
    - **Keep unchanged** — repost the existing milestones as-is (rotates the comment
      to keep it recent)
    - **Skip** — don't touch the milestone comment at all (leave it where it is)
-4. If update or keep:
-   a. Build the updated ADF body using the milestone comment format below
-   b. Post as a **new comment** on the JIRA_FEATURE issue
-   c. **Retire the old milestone comment**: The Atlassian MCP has no delete-comment
+3. If update or keep:
+   a. **Save the updated milestones array to `last-run.json` first** (local state
+      is always written before the Jira comment, so a failure posting to Jira
+      doesn't lose the update)
+   b. Build the updated ADF body using the milestone comment format below
+   c. Post as a **new comment** on the JIRA_FEATURE issue
+   d. **Retire the old milestone comment**: The Atlassian MCP has no delete-comment
       tool. Instead, update the old comment's body to
       `~~This milestone plan has been superseded by the {date} update below.~~`
       using `addCommentToJiraIssue` with the old `commentId`.
-   d. Save the new comment ID to `milestoneCommentId` in state
+   e. Save the new comment ID to `milestoneCommentId` in state
 
-#### If no milestone comment exists
+#### If no milestones exist
 
-1. Use AskUserQuestion: "No milestone plan comment found. Create one?"
-   - **Yes** — ask for milestones via free text, build ADF table, post as new comment
+1. Use AskUserQuestion: "No milestone plan found. Create one?"
+   - **Yes** — ask for milestones via free text, build milestones array, save to
+     `last-run.json`, then post as new Jira comment
    - **No** — skip silently
 2. Save comment ID to state if created
 
@@ -405,11 +428,17 @@ cat > "$LAST_RUN_FILE" <<JSON
   "lastRunMode": "$(if $DRY_RUN; then echo 'dry-run'; else echo 'posted'; fi)",
   "lastRunFeature": "$JIRA_FEATURE",
   "milestoneCommentId": "$MILESTONE_COMMENT_ID",
+  "milestones": $MILESTONES_JSON,
   "prsSeen": { "open": $OPEN_COUNT, "merged": $MERGED_COUNT },
   "boardSeen": { "total": $BOARD_TOTAL, "inProgress": $IN_PROGRESS_COUNT }
 }
 JSON
 ```
+
+The `milestones` array is the local source of truth for milestone data. It is
+always written to `last-run.json` before posting to Jira, so if the Jira comment
+is lost (accidental deletion, bulk comment cleanup, etc.), milestones can be
+reconstructed from this file without user input.
 
 ## Error Handling
 
